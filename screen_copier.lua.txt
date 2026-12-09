@@ -1,0 +1,1068 @@
+--[[
+  ═══════════════════════════════════════════════════════════════════════════
+  SCREEN COPIER  (GUIs · VFX · maps · animations)
+  ═══════════════════════════════════════════════════════════════════════════
+  WHAT IT DOES
+    • click copy (toggle ON) - click ANYTHING on your screen:
+        - a GUI element (button / frame / label...)  -> copied + live preview
+        - a VFX (particles / fire / beams / decals)  -> copied + live preview
+        - anything else in the world                 -> its whole map/build
+          is captured as a serialised tree
+    • anim tracker - while ON, every animation that plays on your character
+      (run / sprint / jump / fall / fly / attack...) is captured live with
+      its asset id; [anim scan] also sweeps the whole game for stored anims;
+      [play last anim] replays the newest one on your character
+    • save panel - pick the capture, type a name, choose format
+      (txt / json / both) and [save]: files land in the executor's workspace
+      folder as <name>.txt and/or <name>.json. [copy txt] puts the text on
+      your clipboard instead.
+    • open/close - the floating "CP" button always stays on screen; the key C
+      toggles the window too.
+
+  NOTES
+    - the anim pack entry keeps growing while the tracker is on - save it
+      whenever you want a snapshot
+    - GUI previews are cloned with scripts stripped (foreign code never runs)
+    - re-executing is safe
+--]]
+
+local genv = (type(getgenv) == "function" and getgenv()) or _G
+if genv.__SCREEN_COPIER_UNLOAD__ then
+    pcall(genv.__SCREEN_COPIER_UNLOAD__)
+end
+
+local PlayersService    = game:GetService("Players")
+local UserInputService  = game:GetService("UserInputService")
+local StarterGui        = game:GetService("StarterGui")
+local GuiService        = game:GetService("GuiService")
+local HttpService       = game:GetService("HttpService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ReplicatedFirst   = game:GetService("ReplicatedFirst")
+local LocalPlayer       = PlayersService.LocalPlayer
+
+local TOGGLE_KEY = Enum.KeyCode.C
+
+-- ═════════════════════════════════════════════ state
+local BG, BG_LIGHT = Color3.fromRGB(18, 18, 22), Color3.fromRGB(28, 28, 34)
+local OUTLINE, TEXT, TEXT_DIM = Color3.fromRGB(48, 48, 58), Color3.fromRGB(235, 235, 235), Color3.fromRGB(150, 150, 158)
+local ACCENT, GOOD, WARN = Color3.fromRGB(120, 180, 255), Color3.fromRGB(90, 220, 120), Color3.fromRGB(230, 200, 80)
+
+local connections = {}
+local gui
+local logLabels = {}
+local logPane, logList
+local LOGTS = 12
+
+local state = {
+    clickCopy = false,
+    animTrack = false,
+    saveFmt = 1,      -- 1 txt, 2 json, 3 both
+    saveIdx = 1,      -- which capture the save panel points at
+}
+
+local captures = {}   -- { {kind="gui"|"vfx"|"map"|"anims", label=..., data=...} }
+local anims = {}      -- { {id, path, name} }  (shared by tracker + scan)
+local animSeen = {}   -- id -> true
+local previewGui = nil
+local previewParts = {}
+
+local function connect(sig, fn)
+    local ok, c = pcall(function() return sig:Connect(fn) end)
+    if ok and c then table.insert(connections, c) end
+end
+
+local function log(msg, color)
+    print("[screen copier] " .. msg)
+    if logList == nil then return end
+    local lbl = Instance.new("TextLabel")
+    lbl.BackgroundTransparency = 1
+    lbl.Size = UDim2.new(1, -8, 0, 0)
+    lbl.AutomaticSize = Enum.AutomaticSize.Y
+    lbl.Font = Enum.Font.Code
+    lbl.TextSize = LOGTS
+    lbl.TextWrapped = true
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.TextYAlignment = Enum.TextYAlignment.Top
+    lbl.TextColor3 = color or TEXT_DIM
+    lbl.Text = msg
+    lbl.LayoutOrder = #logLabels + 1
+    lbl.Parent = logList
+    table.insert(logLabels, lbl)
+    if #logLabels > 200 then
+        local old = table.remove(logLabels, 1)
+        pcall(function() old:Destroy() end)
+    end
+    task.defer(function()
+        if logPane then
+            logPane.CanvasPosition = Vector2.new(0,
+                math.max(logPane.AbsoluteCanvasSize.Y - logPane.AbsoluteSize.Y, 0))
+        end
+    end)
+end
+
+local function notify(title, text)
+    pcall(function()
+        StarterGui:SetCore("SendNotification", { Title = title, Text = text, Duration = 4 })
+    end)
+end
+
+local function pathOf(inst)
+    if typeof(inst) ~= "Instance" then return tostring(inst) end
+    local parts = {}
+    local cur = inst
+    while cur ~= nil and cur ~= game do
+        table.insert(parts, 1, cur.Name)
+        cur = cur.Parent
+    end
+    return table.concat(parts, ".")
+end
+
+-- ═════════════════════════════════════════════ serialisation (shared)
+local function fmt(n)
+    if n == math.floor(n) then return string.format("%d", n) end
+    return string.format("%.4f", n)
+end
+local function serColor3(c) return fmt(c.R) .. "," .. fmt(c.G) .. "," .. fmt(c.B) end
+local function serVector3(v) return fmt(v.X) .. "," .. fmt(v.Y) .. "," .. fmt(v.Z) end
+local function serVector2(v) return fmt(v.X) .. "," .. fmt(v.Y) end
+local function serUDim2(u) return fmt(u.X.Scale) .. "," .. fmt(u.X.Offset) .. "," .. fmt(u.Y.Scale) .. "," .. fmt(u.Y.Offset) end
+local function serUDim(u) return fmt(u.Scale) .. "," .. fmt(u.Offset) end
+local function serCFrame(cf)
+    local x, y, z, r00, r01, r02, r10, r11, r12, r20, r21, r22 = cf:GetComponents()
+    return table.concat({ fmt(x), fmt(y), fmt(z), fmt(r00), fmt(r01), fmt(r02),
+        fmt(r10), fmt(r11), fmt(r12), fmt(r20), fmt(r21), fmt(r22) }, ",")
+end
+local function serNumberSequence(ns)
+    local out = {}
+    for _, kp in ipairs(ns.Keypoints) do
+        table.insert(out, fmt(kp.Time) .. "," .. fmt(kp.Value) .. "," .. fmt(kp.Envelope))
+    end
+    return table.concat(out, ";")
+end
+local function serColorSequence(cs)
+    local out = {}
+    for _, kp in ipairs(cs.Keypoints) do
+        table.insert(out, fmt(kp.Time) .. "," .. serColor3(kp.Value))
+    end
+    return table.concat(out, ";")
+end
+local function serRect(r) return serVector2(r.Min) .. ";" .. serVector2(r.Max) end
+local function serEnum(e)
+    local class, name = string.match(tostring(e), "^Enum%.([%w_]+)%.([%w_]+)$")
+    if class then return class .. "/" .. name end
+    return nil
+end
+
+local function serValue(v)
+    local t = typeof(v)
+    if t == "string" then return "s:" .. v end
+    if t == "number" then return "n:" .. fmt(v) end
+    if t == "boolean" then return "b:" .. tostring(v) end
+    if t == "Color3" then return "c3:" .. serColor3(v) end
+    if t == "Vector3" then return "v3:" .. serVector3(v) end
+    if t == "Vector2" then return "v2:" .. serVector2(v) end
+    if t == "UDim2" then return "ud2:" .. serUDim2(v) end
+    if t == "UDim" then return "ud:" .. serUDim(v) end
+    if t == "CFrame" then return "cf:" .. serCFrame(v) end
+    if t == "NumberSequence" then return "ns:" .. serNumberSequence(v) end
+    if t == "ColorSequence" then return "cs:" .. serColorSequence(v) end
+    if t == "Rect" then return "rt:" .. serRect(v) end
+    if t == "EnumItem" then
+        local e = serEnum(v)
+        if e then return "en:" .. e end
+    end
+    return nil
+end
+
+-- class -> visual properties worth copying
+local PROPS = {
+    BasePart = { "Anchored", "Transparency", "CanCollide", "CastShadow",
+        "Color", "Material", "Reflectance", "Size", "CFrame" },
+    Part = { "+Shape" },
+    MeshPart = { "MeshId", "TextureID", "DoubleSided" },
+    UnionOperation = { "MeshId", "TextureID" },
+    Decal = { "Texture", "Face", "Transparency", "Color", "ZIndex" },
+    Texture = { "Texture", "Face", "Transparency", "Color", "StudsPerTileU", "StudsPerTileV", "ZIndex" },
+    PointLight = { "Brightness", "Color", "Range", "Enabled", "Shadows" },
+    SpotLight = { "Brightness", "Color", "Range", "Enabled", "Shadows", "Angle", "Face" },
+    SurfaceLight = { "Brightness", "Color", "Range", "Enabled", "Shadows", "Angle", "Face" },
+    Fire = { "Color", "SecondaryColor", "Size", "Heat", "Enabled" },
+    Smoke = { "Color", "Size", "Opacity", "RiseVelocity", "TimeScale", "Enabled" },
+    Sparkles = { "SparkleColor", "Size", "Enabled" },
+    ParticleEmitter = { "Texture", "Color", "Rate", "Lifetime", "Speed", "LightEmission",
+        "LightInfluence", "Transparency", "Size", "Enabled", "ZOffset", "Drag", "SpreadAngle",
+        "Rotation", "RotSpeed", "Acceleration", "EmissionDirection", "LockedToPart" },
+    Beam = { "Color", "LightEmission", "Transparency", "Width0", "Width1",
+        "Texture", "TextureSpeed", "FaceCamera", "Segments", "CurveSize0", "CurveSize1" },
+    Trail = { "Color", "LightEmission", "Transparency", "Lifetime", "WidthScale",
+        "Texture", "FaceCamera", "Enabled" },
+    Attachment = { "CFrame", "Visible" },
+    Sound = { "SoundId", "Volume", "Looped", "PlaybackSpeed" },
+    Animation = { "AnimationId" },
+    BillboardGui = { "Size", "StudsOffsetWorldSpace", "AlwaysOnTop", "MaxDistance", "Enabled", "LightInfluence" },
+    Model = {}, Folder = {},
+    Weld = { "Part0", "Part1", "C0", "C1" },
+    WeldConstraint = { "Part0", "Part1" },
+    Motor6D = { "Part0", "Part1", "C0", "C1" },
+    ScreenGui = { "Enabled", "ResetOnSpawn", "IgnoreGuiInset", "DisplayOrder", "ZIndexBehavior" },
+    Frame = { "BackgroundColor3", "BackgroundTransparency", "BorderSizePixel", "BorderColor3",
+        "Size", "Position", "AnchorPoint", "Rotation", "Visible", "ZIndex", "ClipsDescendants", "Active" },
+    ScrollingFrame = { "CanvasSize", "ScrollBarThickness", "ScrollingDirection",
+        "ScrollingEnabled", "Size", "Position", "AnchorPoint", "Visible", "ZIndex", "ClipsDescendants" },
+    TextLabel = { "Text", "TextColor3", "TextSize", "Font", "TextXAlignment", "TextYAlignment",
+        "TextWrapped", "TextScaled", "TextTransparency", "TextStrokeColor3", "TextStrokeTransparency",
+        "RichText", "BackgroundColor3", "BackgroundTransparency", "BorderSizePixel",
+        "Size", "Position", "AnchorPoint", "Rotation", "Visible", "ZIndex", "ClipsDescendants" },
+    TextButton = { "Text", "TextColor3", "TextSize", "Font", "TextXAlignment", "TextWrapped",
+        "TextTransparency", "RichText", "AutoButtonColor", "BackgroundColor3", "BackgroundTransparency",
+        "BorderSizePixel", "Size", "Position", "AnchorPoint", "Rotation", "Visible", "ZIndex", "ClipsDescendants" },
+    TextBox = { "Text", "TextColor3", "TextSize", "Font", "TextXAlignment", "TextWrapped",
+        "PlaceholderText", "ClearTextOnFocus", "MultiLine", "TextEditable",
+        "BackgroundColor3", "BackgroundTransparency", "BorderSizePixel",
+        "Size", "Position", "AnchorPoint", "Visible", "ZIndex" },
+    ImageLabel = { "Image", "ImageColor3", "ImageTransparency", "ScaleType", "SliceCenter",
+        "TileSize", "BackgroundColor3", "BackgroundTransparency", "BorderSizePixel",
+        "Size", "Position", "AnchorPoint", "Rotation", "Visible", "ZIndex" },
+    ImageButton = { "Image", "ImageColor3", "ImageTransparency", "ScaleType", "SliceCenter",
+        "AutoButtonColor", "BackgroundColor3", "BackgroundTransparency", "BorderSizePixel",
+        "Size", "Position", "AnchorPoint", "Visible", "ZIndex" },
+    UIListLayout = { "Padding", "SortOrder", "FillDirection", "HorizontalAlignment", "VerticalAlignment" },
+    UIGridLayout = { "CellSize", "CellPadding", "SortOrder", "FillDirection", "HorizontalAlignment", "VerticalAlignment" },
+    UIPadding = { "PaddingTop", "PaddingBottom", "PaddingLeft", "PaddingRight" },
+    UICorner = { "CornerRadius" },
+    UIStroke = { "Color", "Thickness", "Transparency", "ApplyStrokeMode" },
+    UIGradient = { "Color", "Rotation", "Offset" },
+    UIScale = { "Scale" },
+    SurfaceGui = { "CanvasSize", "PixelsPerStud", "SizingMode", "LightInfluence", "Enabled", "Face" },
+}
+local BASE_CLASS = {
+    Part = "BasePart", WedgePart = "BasePart", CornerWedgePart = "BasePart",
+    TrussPart = "BasePart", MeshPart = "BasePart", UnionOperation = "BasePart",
+    StringValue = "ValueBase", IntValue = "ValueBase", BoolValue = "ValueBase",
+    NumberValue = "ValueBase", ObjectValue = "ValueBase",
+}
+local VALUEBASE = { "Value" }
+local SERIALIZED = {}
+for k in pairs(PROPS) do SERIALIZED[k] = true end
+for k in pairs(BASE_CLASS) do SERIALIZED[k] = true end
+
+local function propsForClass(className)
+    local lists = {}
+    if PROPS[className] then table.insert(lists, PROPS[className]) end
+    local base = BASE_CLASS[className]
+    if base == "ValueBase" then
+        table.insert(lists, VALUEBASE)
+    elseif base and PROPS[base] then
+        table.insert(lists, PROPS[base])
+    end
+    -- text/image inheritance
+    if PROPS[className] == nil then
+        if string.sub(className, 1, 5) == "Image" then table.insert(lists, PROPS.ImageLabel) end
+    end
+    local all, seen = {}, {}
+    for _, list in ipairs(lists) do
+        for _, p in ipairs(list) do
+            local name = string.gsub(p, "^%+", "")
+            if not seen[name] then seen[name] = true table.insert(all, name) end
+        end
+    end
+    return all
+end
+
+local function dumpInstance(inst, depth)
+    if depth > 30 then return nil end
+    local className = inst.ClassName
+    if not SERIALIZED[className] then return nil end
+    local node = { class = className, name = inst.Name, props = {}, children = {} }
+    for _, propName in ipairs(propsForClass(className)) do
+        local ok, value = pcall(function() return inst[propName] end)
+        if ok and value ~= nil then
+            if typeof(value) == "Instance" then
+                -- weld / beam internal refs: skip (standalone copies)
+            else
+                local s = serValue(value)
+                if s then node.props[propName] = s end
+            end
+        end
+    end
+    for _, c in ipairs(inst:GetChildren()) do
+        local child = dumpInstance(c, depth + 1)
+        if child then table.insert(node.children, child) end
+    end
+    return node
+end
+
+local function countTree(node)
+    local n = 1
+    for _, c in ipairs(node.children) do n = n + countTree(c) end
+    return n
+end
+
+-- ═════════════════════════════════════════════ text / json renderers
+local function nodeToTxt(node, depth, out)
+    local ind = string.rep("    ", depth)
+    table.insert(out, ind .. node.class .. "  \"" .. node.name .. "\"")
+    local keys = {}
+    for k in pairs(node.props) do table.insert(keys, k) end
+    table.sort(keys)
+    for _, k in ipairs(keys) do
+        table.insert(out, ind .. "    ." .. k .. " = " .. node.props[k])
+    end
+    for _, c in ipairs(node.children) do nodeToTxt(c, depth + 1, out) end
+end
+
+local function captureToTxt(entry)
+    local out = {}
+    table.insert(out, "-- screen copier dump ----------------------------------------")
+    table.insert(out, "kind:  " .. entry.kind)
+    table.insert(out, "label: " .. entry.label)
+    pcall(function() table.insert(out, "time:  " .. os.date("%Y-%m-%d %H:%M:%S")) end)
+    table.insert(out, "")
+    if entry.kind == "anims" then
+        table.insert(out, "animations (" .. #entry.data .. "):")
+        for _, a in ipairs(entry.data) do
+            table.insert(out, "  " .. a.id .. "    <- " .. a.path .. "   [" .. (a.name or "?") .. "]")
+        end
+    elseif entry.data then
+        nodeToTxt(entry.data, 0, out)
+    end
+    table.insert(out, "")
+    table.insert(out, "instances: " .. (entry.count or (entry.data and countTree(entry.data)) or #anims))
+    return table.concat(out, "\n")
+end
+
+local function captureToJson(entry)
+    local obj = {
+        kind = entry.kind, label = entry.label,
+        savedAt = os.date("%Y-%m-%d %H:%M:%S"),
+    }
+    if entry.kind == "anims" then
+        obj.animations = entry.data
+    else
+        obj.tree = entry.data
+    end
+    local ok, s = pcall(function() return HttpService:JSONEncode(obj) end)
+    if ok then return s end
+    return "{}"
+end
+
+local function addCapture(kind, label, data)
+    local entry = { kind = kind, label = label, data = data, count = data and countTree(data) or nil }
+    table.insert(captures, entry)
+    state.saveIdx = #captures
+    log(string.format("captured [%s] %s  (%d instances)", kind, label, entry.count or 0), GOOD)
+    return entry
+end
+
+-- ═════════════════════════════════════════════ GUI hit-testing
+local function foreignScreenGuis()
+    local list = {}
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    if pg then
+        for _, c in ipairs(pg:GetChildren()) do
+            if c:IsA("ScreenGui") and c ~= gui then table.insert(list, c) end
+        end
+    end
+    pcall(function()
+        if gethui then
+            for _, c in ipairs(gethui():GetChildren()) do
+                if c:IsA("ScreenGui") and c ~= gui then table.insert(list, c) end
+            end
+        end
+    end)
+    return list
+end
+
+local function pointInGui(obj, p, pad)
+    local pos, size = obj.AbsolutePosition, obj.AbsoluteSize
+    return p.X >= pos.X - pad and p.X <= pos.X + size.X + pad
+        and p.Y >= pos.Y - pad and p.Y <= pos.Y + size.Y + pad
+end
+
+local function deepestAt(root, p)
+    local best = nil
+    for _, c in ipairs(root:GetChildren()) do
+        if c:IsA("GuiObject") and c.Visible and pointInGui(c, p, 6) then
+            local deeper = deepestAt(c, p)
+            best = deeper or c
+        end
+    end
+    return best
+end
+
+local function guiAt(mouseLoc)
+    local inset = GuiService:GetGuiInset()
+    for _, sg in ipairs(foreignScreenGuis()) do
+        if sg.Enabled then
+            local p = sg.IgnoreGuiInset and mouseLoc or Vector2.new(mouseLoc.X, mouseLoc.Y - inset.Y)
+            local hit = deepestAt(sg, p)
+            if hit then return hit end
+        end
+    end
+    return nil
+end
+
+local function inOurGui(inst)
+    local cur = inst
+    while cur ~= nil do
+        if cur == gui then return true end
+        cur = cur.Parent
+    end
+    return false
+end
+
+-- ═════════════════════════════════════════════ previews
+local function stripScripts(inst)
+    for _, d in ipairs(inst:GetDescendants()) do
+        if d:IsA("BaseScript") or d:IsA("ModuleScript") then
+            pcall(function() d:Destroy() end)
+        end
+    end
+end
+
+local function previewGuiElement(el)
+    pcall(function()
+        if previewGui then previewGui:Destroy() end
+        previewGui = Instance.new("ScreenGui")
+        previewGui.Name = "CopiedGuiPreview"
+        previewGui.ResetOnSpawn = false
+        previewGui.IgnoreGuiInset = true
+        previewGui.DisplayOrder = 999998
+        local ok = pcall(function()
+            previewGui.Parent = (type(gethui) == "function" and gethui()) or game:GetService("CoreGui")
+        end)
+        if (not ok or previewGui.Parent == nil) and LocalPlayer:FindFirstChild("PlayerGui") then
+            previewGui.Parent = LocalPlayer.PlayerGui
+        end
+        local clone = el:Clone()
+        stripScripts(clone)
+        -- force standalone placement using absolute geometry
+        if clone:IsA("GuiObject") then
+            clone.AnchorPoint = Vector2.new(0, 0)
+            clone.Position = UDim2.fromOffset(math.max(el.AbsolutePosition.X, 4), math.max(el.AbsolutePosition.Y, 4))
+            clone.Size = UDim2.fromOffset(math.max(el.AbsoluteSize.X, 20), math.max(el.AbsoluteSize.Y, 12))
+            clone.Active = false
+        end
+        clone.Parent = previewGui
+        log("GUI preview spawned (top-left of where you clicked it; scripts stripped)", GOOD)
+        task.delay(20, function()
+            pcall(function() previewGui:Destroy() end)
+            previewGui = nil
+        end)
+    end)
+end
+
+local function previewVfxLive(instances)
+    pcall(function()
+        for _, p in ipairs(previewParts) do pcall(function() p:Destroy() end) end
+        previewParts = {}
+        local cam = workspace.CurrentCamera
+        if cam == nil then return end
+        local holder = Instance.new("Part")
+        holder.Anchored = true
+        holder.CanCollide = false
+        holder.Transparency = 0.4
+        holder.Size = Vector3.new(6, 1, 6)
+        holder.Color = Color3.fromRGB(60, 60, 70)
+        holder.CFrame = cam.CFrame * CFrame.new(0, 0, -14)
+        holder.Parent = workspace
+        table.insert(previewParts, holder)
+        local a0 = Instance.new("Attachment", holder)
+        a0.WorldPosition = holder.Position + Vector3.new(-2, 2, 0)
+        local a1 = Instance.new("Attachment", holder)
+        a1.WorldPosition = holder.Position + Vector3.new(2, 2, 0)
+        for _, vfx in ipairs(instances) do
+            local clone = vfx:Clone()
+            if clone:IsA("Beam") or clone:IsA("Trail") then
+                clone.Attachment0 = a0
+                clone.Attachment1 = a1
+            end
+            clone.Parent = holder
+        end
+        task.delay(25, function()
+            pcall(function() holder:Destroy() end)
+        end)
+        log("VFX preview: " .. #instances .. " effect(s) playing on the part ahead", GOOD)
+        notify("VFX copied", #instances .. " effects previewing ahead of you")
+    end)
+end
+
+-- ═════════════════════════════════════════════ world click (vfx / map)
+local VFX_CLASSES = {
+    ParticleEmitter = true, Fire = true, Smoke = true, Sparkles = true,
+    Beam = true, Trail = true, Decal = true, Texture = true,
+    PointLight = true, SpotLight = true, SurfaceLight = true,
+}
+
+local function outermostModel(inst)
+    local current = inst
+    local chosen = nil
+    while current ~= nil and current ~= workspace do
+        if current:IsA("Model") then
+            if PlayersService:GetPlayerFromCharacter(current) == nil then
+                chosen = current
+            end
+        end
+        current = current.Parent
+    end
+    return chosen
+end
+
+local function handleWorldClick(mouseLoc)
+    local cam = workspace.CurrentCamera
+    if cam == nil then return end
+    local okRay, unit = pcall(function()
+        return cam:ScreenPointToRay(mouseLoc.X, mouseLoc.Y)
+    end)
+    if not okRay then return end
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = { LocalPlayer.Character }
+    local result = workspace:Raycast(unit.Origin, unit.Direction * 1000, params)
+    if result == nil then
+        log("clicked empty space", TEXT_DIM)
+        return
+    end
+    local hit = result.Instance
+
+    -- VFX directly on / under the hit part?
+    local vfxList = {}
+    local function harvest(parent)
+        for _, c in ipairs(parent:GetChildren()) do
+            if VFX_CLASSES[c.ClassName] then table.insert(vfxList, c) end
+        end
+    end
+    harvest(hit)
+    if hit.Parent and hit.Parent ~= workspace then harvest(hit.Parent) end
+    if #vfxList > 0 then
+        local nodes = {}
+        for _, v in ipairs(vfxList) do
+            local n = dumpInstance(v, 0)
+            if n then table.insert(nodes, n) end
+        end
+        if #nodes > 0 then
+            local label = vfxList[1].Name .. (vfxList[1].Parent and (" @ " .. pathOf(vfxList[1].Parent)) or "")
+            addCapture("vfx", label, { class = "Folder", name = "vfx", props = {}, children = nodes })
+            previewVfxLive(vfxList)
+            return
+        end
+    end
+
+    -- otherwise: map/build capture
+    local model = outermostModel(hit)
+    if model then
+        local data = dumpInstance(model, 0)
+        if data and #data.children > 0 then
+            addCapture("map", model.Name, data)
+            notify("Map captured", model.Name .. " - save it from the panel below")
+        else
+            log("model had nothing serialisable", WARN)
+        end
+    else
+        log("clicked part has no model / vfx around it", TEXT_DIM)
+    end
+end
+
+-- ═════════════════════════════════════════════ anim tracker
+local function addAnim(id, path, name)
+    if animSeen[id] then return end
+    animSeen[id] = true
+    table.insert(anims, 1, { id = id, path = path, name = name or "?" })
+    log("ANIM  " .. id .. "    <- " .. path, ACCENT)
+end
+
+local function hookAnimator(animator)
+    connect(animator.AnimationPlayed, function(track)
+        pcall(function()
+            local a = track.Animation
+            if a and a.AnimationId ~= "" then
+                addAnim(a.AnimationId, a:GetFullName(), track.Name)
+            end
+        end)
+    end)
+    log("anim tracker hooked to your Animator (move / jump / fall to capture)", GOOD)
+end
+
+local function watchCharacter(char)
+    task.spawn(function()
+        for _ = 1, 50 do
+            local hum = char:FindFirstChildOfClass("Humanoid")
+            local animator = hum and hum:FindFirstChildOfClass("Animator")
+            if animator then hookAnimator(animator) return end
+            task.wait(0.2)
+        end
+    end)
+end
+
+local function animScan()
+    local roots = { workspace, ReplicatedStorage, ReplicatedFirst,
+        LocalPlayer:FindFirstChild("PlayerGui") }
+    for _, plr in ipairs(PlayersService:GetPlayers()) do
+        if plr.Character then table.insert(roots, plr.Character) end
+        local bp = plr:FindFirstChild("Backpack")
+        if bp then table.insert(roots, bp) end
+    end
+    local n = 0
+    for _, root in ipairs(roots) do
+        pcall(function()
+            for _, d in ipairs(root:GetDescendants()) do
+                if d:IsA("Animation") then
+                    local ok, id = pcall(function() return d.AnimationId end)
+                    if ok and id and id ~= "" then
+                        addAnim(id, d:GetFullName(), d.Name)
+                        n = n + 1
+                    end
+                end
+            end
+        end)
+    end
+    log("anim scan done - " .. n .. " checked, " .. #anims .. " unique ids total", GOOD)
+end
+
+local function playLastAnim()
+    if #anims == 0 then log("no anims captured yet", WARN) return end
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local animator = hum and hum:FindFirstChildOfClass("Animator")
+    if animator == nil then log("your character has no Animator right now", WARN) return end
+    pcall(function()
+        local a = Instance.new("Animation")
+        a.AnimationId = anims[1].id
+        local track = animator:LoadAnimation(a)
+        track:Play()
+        log("playing " .. anims[1].id .. "  (" .. anims[1].name .. ")", GOOD)
+    end)
+end
+
+local animsPack = nil
+local function ensureAnimsPack()
+    if animsPack == nil then
+        animsPack = { kind = "anims", label = "animation pack (live)", data = anims, count = nil }
+        table.insert(captures, animsPack)
+    end
+    animsPack.count = #anims
+    return animsPack
+end
+
+-- ═════════════════════════════════════════════ save panel logic
+local fmtNames = { "txt", "json", "both" }
+local nameBox, capBtn, fmtBtn
+
+local function saveCurrent()
+    local entry = captures[state.saveIdx]
+    if entry == nil then log("nothing to save yet", WARN) return end
+    if entry.kind == "anims" then entry.count = #anims end
+    local base = nameBox.Text
+    base = string.gsub(string.gsub(base, "^%s*(.-)%s*$", "%1"), "[^%w%-_%.]", "_")
+    if base == "" then base = "capture" .. state.saveIdx end
+    local fmt = fmtNames[state.saveFmt]
+    local saved = {}
+    if fmt == "txt" or fmt == "both" then
+        local ok = pcall(function() writefile(base .. ".txt", captureToTxt(entry)) end)
+        if ok then table.insert(saved, base .. ".txt") end
+    end
+    if fmt == "json" or fmt == "both" then
+        local ok = pcall(function() writefile(base .. ".json", captureToJson(entry)) end)
+        if ok then table.insert(saved, base .. ".json") end
+    end
+    if #saved > 0 then
+        log("saved " .. table.concat(saved, " + ") .. " (executor workspace folder)", GOOD)
+        notify("Saved", table.concat(saved, " + "))
+    else
+        log("writefile unavailable in this executor - use [copy txt] instead", WARN)
+    end
+end
+
+-- ═════════════════════════════════════════════ UI (mobile first)
+local isTouch = UserInputService.TouchEnabled
+LOGTS = isTouch and 13 or 12
+
+do
+    gui = Instance.new("ScreenGui")
+    gui.Name = "ScreenCopier"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.DisplayOrder = 999999
+    local ok = pcall(function()
+        gui.Parent = (type(gethui) == "function" and gethui()) or game:GetService("CoreGui")
+    end)
+    if (not ok or gui.Parent == nil) and LocalPlayer:FindFirstChild("PlayerGui") then
+        gui.Parent = LocalPlayer.PlayerGui
+    end
+
+    local main = Instance.new("Frame")
+    main.AnchorPoint = Vector2.new(0.5, 0.5)
+    main.Position = UDim2.fromScale(0.5, 0.5)
+    main.BackgroundColor3 = BG
+    main.BorderSizePixel = 0
+    main.Active = true
+    main.Parent = gui
+    Instance.new("UICorner", main).CornerRadius = UDim.new(0, 6)
+    local stroke = Instance.new("UIStroke", main)
+    stroke.Color = OUTLINE
+    stroke.Thickness = 1
+
+    local TOPH = isTouch and 40 or 32
+    local BTNH = isTouch and 38 or 26
+
+    local function refit()
+        local cam = workspace.CurrentCamera
+        local vp = cam and cam.ViewportSize or Vector2.new(640, 360)
+        local w = math.clamp(math.floor(vp.X) - 20, 430, 600)
+        local h = math.clamp(math.floor(vp.Y) - 20, 320, 440)
+        main.Size = UDim2.fromOffset(w, h)
+    end
+    refit()
+    pcall(function()
+        workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(refit)
+    end)
+
+    local topbar = Instance.new("Frame")
+    topbar.Size = UDim2.new(1, 0, 0, TOPH)
+    topbar.BackgroundColor3 = BG_LIGHT
+    topbar.BorderSizePixel = 0
+    topbar.Parent = main
+    Instance.new("UICorner", topbar).CornerRadius = UDim.new(0, 6)
+
+    local title = Instance.new("TextLabel")
+    title.BackgroundTransparency = 1
+    title.Position = UDim2.fromOffset(10, 0)
+    title.Size = UDim2.new(1, -60, 1, 0)
+    title.Font = Enum.Font.Code
+    title.TextSize = isTouch and 15 or 14
+    title.TextColor3 = TEXT
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Text = "Screen copier  [C]"
+    title.Parent = topbar
+
+    local closeBtn = Instance.new("TextButton")
+    closeBtn.AnchorPoint = Vector2.new(1, 0.5)
+    closeBtn.Position = UDim2.new(1, -8, 0.5, 0)
+    closeBtn.Size = UDim2.fromOffset(isTouch and 34 or 24, isTouch and 30 or 20)
+    closeBtn.BackgroundColor3 = Color3.fromRGB(120, 40, 40)
+    closeBtn.TextColor3 = TEXT
+    closeBtn.Font = Enum.Font.Code
+    closeBtn.TextSize = isTouch and 14 or 12
+    closeBtn.Text = "X"
+    closeBtn.AutoButtonColor = false
+    closeBtn.BorderSizePixel = 0
+    closeBtn.Parent = topbar
+    Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 4)
+    closeBtn.MouseButton1Click:Connect(function() main.Visible = false end)
+
+    local dragging, dragStart, startPos = false, nil, nil
+    topbar.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging, dragStart, startPos = true, input.Position, main.Position
+        end
+    end)
+    connect(UserInputService.InputChanged, function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - dragStart
+            main.AnchorPoint = Vector2.new(0, 0)
+            main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X,
+                startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        end
+    end)
+    connect(UserInputService.InputEnded, function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end)
+    connect(UserInputService.InputBegan, function(input, processed)
+        if not processed and input.KeyCode == TOGGLE_KEY then
+            main.Visible = not main.Visible
+        end
+    end)
+
+    -- action grid (2 rows)
+    local controls = Instance.new("Frame")
+    controls.Position = UDim2.fromOffset(8, TOPH + 8)
+    controls.Size = UDim2.new(1, -16, 0, 2 * (BTNH + 6) + 6)
+    controls.BackgroundTransparency = 1
+    controls.Parent = main
+    local grid = Instance.new("UIGridLayout", controls)
+    grid.CellSize = UDim2.new(1 / 3, -6, 0, BTNH)
+    grid.CellPadding = UDim2.fromOffset(6, 6)
+    grid.SortOrder = Enum.SortOrder.LayoutOrder
+
+    local order = 0
+    local function mkToggle(text, default, onChange)
+        order = order + 1
+        local b = Instance.new("TextButton")
+        b.BackgroundColor3 = BG_LIGHT
+        b.TextColor3 = TEXT_DIM
+        b.Font = Enum.Font.Code
+        b.TextSize = isTouch and 12 or 11
+        b.AutoButtonColor = false
+        b.BorderSizePixel = 0
+        b.LayoutOrder = order
+        b.Parent = controls
+        Instance.new("UICorner", b).CornerRadius = UDim.new(0, 4)
+        local on = default
+        local function render()
+            b.Text = text .. ": " .. (on and "ON" or "off")
+            b.TextColor3 = on and GOOD or TEXT_DIM
+        end
+        b.MouseButton1Click:Connect(function()
+            on = not on
+            render()
+            pcall(onChange, on)
+        end)
+        render()
+        return b
+    end
+
+    mkToggle("click copy", false, function(v)
+        state.clickCopy = v
+        log("click copy: " .. (v and "ON - click any gui / vfx / build" or "off"), v and ACCENT or TEXT_DIM)
+    end)
+    mkToggle("anim tracker", false, function(v)
+        state.animTrack = v
+        ensureAnimsPack()
+        log("anim tracker: " .. (v and "ON - animations captured as you move" or "off"), v and ACCENT or TEXT_DIM)
+    end)
+
+    local function mkBtn(text, fn, accent)
+        order = order + 1
+        local b = Instance.new("TextButton")
+        b.BackgroundColor3 = accent and ACCENT or BG_LIGHT
+        b.TextColor3 = accent and Color3.fromRGB(18, 18, 22) or TEXT
+        b.Font = Enum.Font.Code
+        b.TextSize = isTouch and 12 or 11
+        b.Text = text
+        b.AutoButtonColor = false
+        b.BorderSizePixel = 0
+        b.LayoutOrder = order
+        b.Parent = controls
+        Instance.new("UICorner", b).CornerRadius = UDim.new(0, 4)
+        b.MouseButton1Click:Connect(function() pcall(fn) end)
+        return b
+    end
+
+    mkBtn("anim scan", function() animScan() ensureAnimsPack() end)
+    mkBtn("play last anim", function() playLastAnim() end)
+    mkBtn("copy anim ids", function()
+        if #anims == 0 then log("no anims yet", WARN) return end
+        local t = {}
+        for _, a in ipairs(anims) do table.insert(t, a.id) end
+        pcall(function() setclipboard(table.concat(t, "\n")) end)
+        log(#anims .. " ids copied to clipboard", GOOD)
+    end)
+    mkBtn("clear log", function()
+        for _, l in ipairs(logLabels) do pcall(function() l:Destroy() end) end
+        logLabels = {}
+    end)
+
+    -- ═══ save panel ═══
+    local savePanel = Instance.new("Frame")
+    savePanel.Position = UDim2.fromOffset(8, TOPH + 8 + 2 * (BTNH + 6) + 6)
+    savePanel.Size = UDim2.new(1, -16, 0, BTNH + 8)
+    savePanel.BackgroundColor3 = BG_LIGHT
+    savePanel.BorderSizePixel = 0
+    savePanel.Parent = main
+    Instance.new("UICorner", savePanel).CornerRadius = UDim.new(0, 4)
+    local spList = Instance.new("UIListLayout", savePanel)
+    spList.FillDirection = Enum.FillDirection.Horizontal
+    spList.Padding = UDim.new(0, 6)
+    spList.SortOrder = Enum.SortOrder.LayoutOrder
+    spList.VerticalAlignment = Enum.VerticalAlignment.Center
+    local spPad = Instance.new("UIPadding", savePanel)
+    spPad.PaddingLeft = UDim.new(0, 6)
+    spPad.PaddingRight = UDim.new(0, 6)
+
+    nameBox = Instance.new("TextBox")
+    nameBox.Size = UDim2.new(0.34, -8, 0, BTNH)
+    nameBox.BackgroundColor3 = BG
+    nameBox.TextColor3 = TEXT
+    nameBox.PlaceholderText = "file name..."
+    nameBox.PlaceholderColor3 = TEXT_DIM
+    nameBox.Text = ""
+    nameBox.Font = Enum.Font.Code
+    nameBox.TextSize = isTouch and 12 or 11
+    nameBox.ClearTextOnFocus = false
+    nameBox.TextXAlignment = Enum.TextXAlignment.Left
+    nameBox.LayoutOrder = 1
+    nameBox.Parent = savePanel
+    Instance.new("UICorner", nameBox).CornerRadius = UDim.new(0, 4)
+    local nbPad = Instance.new("UIPadding", nameBox)
+    nbPad.PaddingLeft = UDim.new(0, 6)
+
+    capBtn = Instance.new("TextButton")
+    capBtn.Size = UDim2.new(0.30, -6, 0, BTNH)
+    capBtn.BackgroundColor3 = BG
+    capBtn.TextColor3 = TEXT
+    capBtn.Font = Enum.Font.Code
+    capBtn.TextSize = isTouch and 11 or 10
+    capBtn.AutoButtonColor = false
+    capBtn.BorderSizePixel = 0
+    capBtn.Text = "capture: -"
+    capBtn.LayoutOrder = 2
+    capBtn.Parent = savePanel
+    Instance.new("UICorner", capBtn).CornerRadius = UDim.new(0, 4)
+    capBtn.MouseButton1Click:Connect(function()
+        if #captures == 0 then return end
+        state.saveIdx = state.saveIdx % #captures + 1
+    end)
+
+    fmtBtn = Instance.new("TextButton")
+    fmtBtn.Size = UDim2.new(0.16, -4, 0, BTNH)
+    fmtBtn.BackgroundColor3 = BG
+    fmtBtn.TextColor3 = TEXT
+    fmtBtn.Font = Enum.Font.Code
+    fmtBtn.TextSize = isTouch and 11 or 10
+    fmtBtn.AutoButtonColor = false
+    fmtBtn.BorderSizePixel = 0
+    fmtBtn.Text = "txt"
+    fmtBtn.LayoutOrder = 3
+    fmtBtn.Parent = savePanel
+    Instance.new("UICorner", fmtBtn).CornerRadius = UDim.new(0, 4)
+    fmtBtn.MouseButton1Click:Connect(function()
+        state.saveFmt = state.saveFmt % 3 + 1
+    end)
+
+    local saveBtn = Instance.new("TextButton")
+    saveBtn.Size = UDim2.new(0.10, -4, 0, BTNH)
+    saveBtn.BackgroundColor3 = ACCENT
+    saveBtn.TextColor3 = Color3.fromRGB(18, 18, 22)
+    saveBtn.Font = Enum.Font.Code
+    saveBtn.TextSize = isTouch and 11 or 10
+    saveBtn.AutoButtonColor = false
+    saveBtn.BorderSizePixel = 0
+    saveBtn.Text = "save"
+    saveBtn.LayoutOrder = 4
+    saveBtn.Parent = savePanel
+    Instance.new("UICorner", saveBtn).CornerRadius = UDim.new(0, 4)
+    saveBtn.MouseButton1Click:Connect(function() pcall(saveCurrent) end)
+
+    local copyBtn = Instance.new("TextButton")
+    copyBtn.Size = UDim2.new(0.10, -4, 0, BTNH)
+    copyBtn.BackgroundColor3 = BG
+    copyBtn.TextColor3 = TEXT
+    copyBtn.Font = Enum.Font.Code
+    copyBtn.TextSize = isTouch and 11 or 10
+    copyBtn.AutoButtonColor = false
+    copyBtn.BorderSizePixel = 0
+    copyBtn.Text = "copy"
+    copyBtn.LayoutOrder = 5
+    copyBtn.Parent = savePanel
+    Instance.new("UICorner", copyBtn).CornerRadius = UDim.new(0, 4)
+    copyBtn.MouseButton1Click:Connect(function()
+        local entry = captures[state.saveIdx]
+        if entry == nil then log("nothing to copy", WARN) return end
+        if entry.kind == "anims" then entry.count = #anims end
+        pcall(function() setclipboard(captureToTxt(entry)) end)
+        log("txt of [" .. entry.label .. "] copied to clipboard", GOOD)
+    end)
+
+    task.spawn(function()
+        while true do
+            task.wait(0.3)
+            local entry = captures[state.saveIdx]
+            if entry then
+                if entry.kind == "anims" then entry.count = #anims end
+                capBtn.Text = string.format("capture: %d/%d %s", state.saveIdx, #captures, entry.kind)
+            else
+                capBtn.Text = "capture: -"
+            end
+            fmtBtn.Text = fmtNames[state.saveFmt]
+        end
+    end)
+
+    -- log pane
+    logPane = Instance.new("ScrollingFrame")
+    logPane.Position = UDim2.fromOffset(8, TOPH + 8 + 2 * (BTNH + 6) + 6 + BTNH + 14)
+    logPane.Size = UDim2.new(1, -16, 1, -(TOPH + 16 + 2 * (BTNH + 6) + 6 + BTNH + 14))
+    logPane.BackgroundColor3 = BG_LIGHT
+    logPane.BorderSizePixel = 0
+    logPane.ScrollBarThickness = isTouch and 8 or 4
+    logPane.CanvasSize = UDim2.new(0, 0, 0, 0)
+    logPane.Parent = main
+    Instance.new("UICorner", logPane).CornerRadius = UDim.new(0, 4)
+    local pad = Instance.new("UIPadding", logPane)
+    pad.PaddingLeft = UDim.new(0, 6)
+    pad.PaddingRight = UDim.new(0, 6)
+    pad.PaddingTop = UDim.new(0, 4)
+    pad.PaddingBottom = UDim.new(0, 4)
+    logList = Instance.new("Frame")
+    logList.BackgroundTransparency = 1
+    logList.Size = UDim2.new(1, 0, 1, 0)
+    logList.Parent = logPane
+    local ll = Instance.new("UIListLayout", logList)
+    ll.Padding = UDim.new(0, 2)
+    ll.SortOrder = Enum.SortOrder.LayoutOrder
+
+    -- floating open/close chip (always visible, even when window is closed)
+    local chip = Instance.new("TextButton")
+    chip.AnchorPoint = Vector2.new(1, 1)
+    chip.Position = UDim2.new(1, -12, 1, -12)
+    chip.Size = UDim2.fromOffset(isTouch and 56 or 44, isTouch and 56 or 44)
+    chip.BackgroundColor3 = ACCENT
+    chip.TextColor3 = Color3.fromRGB(18, 18, 22)
+    chip.Font = Enum.Font.Code
+    chip.TextSize = isTouch and 18 or 15
+    chip.Text = "CP"
+    chip.AutoButtonColor = true
+    chip.BorderSizePixel = 0
+    chip.ZIndex = 5
+    chip.Parent = gui
+    Instance.new("UICorner", chip).CornerRadius = UDim.new(1, 0)
+    chip.MouseButton1Click:Connect(function()
+        main.Visible = not main.Visible
+    end)
+end
+
+-- ═════════════════════════════════════════════ click routing
+connect(UserInputService.InputBegan, function(input, processed)
+    if not state.clickCopy then return end
+    if input.UserInputType ~= Enum.UserInputType.MouseButton1
+        and input.UserInputType ~= Enum.UserInputType.Touch then
+        return
+    end
+    local loc = UserInputService:GetMouseLocation()
+    -- never capture clicks that land on our own UI
+    local hitGui = guiAt(loc)
+    if hitGui and inOurGui(hitGui) then return end
+    if hitGui then
+        -- strip our own gui from the search first (deepestAt already skips
+        -- it via foreignScreenGuis), so hitGui is foreign here
+        local node = dumpInstance(hitGui, 0)
+        if node == nil then
+            -- element class not serialised (rare) - climb to parent
+            local parent = hitGui.Parent
+            node = parent and dumpInstance(parent, 0)
+        end
+        if node then
+            addCapture("gui", hitGui.Name .. " (" .. hitGui.ClassName .. ")", node)
+            previewGuiElement(hitGui)
+        else
+            log("that element's class isn't copyable: " .. hitGui.ClassName, WARN)
+        end
+        return
+    end
+    handleWorldClick(loc)
+end)
+
+-- ═════════════════════════════════════════════ boot
+log("screen copier loaded - toggle C / CP chip", GOOD)
+log("1. [click copy] ON -> click any gui element / vfx / build", TEXT)
+log("2. [anim tracker] ON -> move, jump, fall: anims auto-captured", TEXT)
+log("3. name it in the save panel -> pick txt/json/both -> [save]", TEXT)
+if LocalPlayer.Character then
+    watchCharacter(LocalPlayer.Character)
+end
+connect(LocalPlayer.CharacterAdded, watchCharacter)
+
+-- ═════════════════════════════════════════════ unload
+genv.__SCREEN_COPIER_UNLOAD__ = function()
+    for _, c in ipairs(connections) do
+        pcall(function() c:Disconnect() end)
+    end
+    connections = {}
+    pcall(function() if previewGui then previewGui:Destroy() end end)
+    for _, p in ipairs(previewParts) do pcall(function() p:Destroy() end) end
+    pcall(function() gui:Destroy() end)
+end
